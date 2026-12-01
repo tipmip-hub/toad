@@ -1,0 +1,34 @@
+{
+  "title": "TOAD: Tipping and Other Abrupt events Detector",
+  "description": "TOAD is a Python package designed for detecting and clustering abrupt shifts in gridded Earth-system datasets, such as model outputs. The input data should be structured as a 3D array in the format space × space × time, where time can represent actual time or some other forcing variable or bifurcation parameter. TOAD provides a streamlined pipeline for identifying and analyzing spatio-temporal regions that exhibit similar dynamical responses to external forcing.",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "bsd-2-clause",
+  "creators": [
+    {"name": "Harteg, Jakob"},
+    {"name": "Roehrich, Lukas"},
+    {"name": "De Maeyer, Kobe"},
+    {"name": "Garbe, Julius"},
+    {"name": "Sakschewski, Boris"},
+    {"name": "Klose, Ann Kristin"},
+    {"name": "Donges, Jonathan"},
+    {"name": "Winkelmann, Ricarda"},
+    {"name": "Loriani, Sina"}
+  ],
+  "keywords": [
+    "tipping points",
+    "abrupt shifts",
+    "climate science",
+    "spatio-temporal analysis",
+    "clustering",
+    "earth system models"
+  ],
+  "communities": [
+    {"identifier": "eu"},
+    {"identifier": "pikpotsdam"},
+    {"identifier": "climtip"}
+  ],
+  "grants": [
+    {"id": "10.13039/501100000780::101137601"}
+  ]
+}

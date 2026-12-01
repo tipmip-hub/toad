@@ -47,6 +47,8 @@ When creating a new release, maintainers should update the following files:
 Note: `doi` always points to the latest release. 
 3. **`CHANGELOG.md`**: Fill in changes. 
 
+`.zenodo.json` holds the metadata Zenodo uses when it archives a release (title, authors, description, licence, keywords, communities and the ClimTip grant). When this file is present, Zenodo takes its metadata from it and not from `CITATION.cff`, so keep the two in step: if authors, title, description, licence or keywords change in `CITATION.cff`, change them in `.zenodo.json` too. The version and release date are not in it; Zenodo takes those from the GitHub release. The grant entry is required: the ClimTip community on Zenodo rejects a release without it.
+
 Then: 
 1. Commit these changes with the commit message like `Release v1.0.1`:
    ```bash
