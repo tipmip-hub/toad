@@ -14,8 +14,11 @@ import logging
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
+import dask
+import dask.base
 import numpy as np
 import xarray as xr
+from dask.diagnostics import ProgressBar
 from joblib import Parallel, cpu_count, delayed
 from tqdm_joblib import tqdm_joblib
 
@@ -59,7 +62,11 @@ def compute_shifts(
         output_label_suffix: A suffix to add to the output label. Defaults to "".
         overwrite: Whether to overwrite existing variable. Defaults to False.
         run_parallel: Whether to run the shift detection in parallel. Defaults to True.
-        n_jobs: Number of jobs to run in parallel. Defaults to -1 (use all available cores).
+            For in-memory arrays, uses Joblib when True and sequential evaluation when
+            False. For Dask-backed chunked arrays, uses Dask's active scheduler when
+            True and the synchronous (single-threaded) Dask scheduler when False.
+        n_jobs: Number of jobs to run in parallel. Defaults to -1 (all available cores
+            for Joblib, or the active Dask scheduler/client configuration for Dask).
         show_progress: Whether to show a progress bar during parallel processing. Defaults to True.
 
     Returns:
@@ -96,11 +103,8 @@ def compute_shifts(
         raise ValueError("data must be 3-dimensional: time/forcing x space x space")
 
     use_dask = data_array.chunks is not None
-    if use_dask:
-        # TODO implement dask backend
-        raise RuntimeError(
-            "Chunked data is not yet supported. Please call .compute() on the data first."
-        )
+    if use_dask and run_parallel and n_jobs == 0:
+        raise ValueError("n_jobs cannot be 0.")
 
     # Work on a private copy so the user's method object is never modified
     # (e.g. by a method that keeps a warn-once flag on itself). A custom method
@@ -161,87 +165,118 @@ def compute_shifts(
     # Apply the detector
     logger.debug(f"Applying detector {method.__class__.__name__} to {var}")
 
-    # Create a mask for non-constant, non-NaN cells
-    # Create separate masks for constant values and NaN values
-    constant_mask = data_array.min(dim=td.time_dim) == data_array.max(dim=td.time_dim)
-    nan_mask = data_array.isnull().all(dim=td.time_dim)
-
-    # Combine masks to get valid cells (not constant and not all NaN)
-    valid_mask = ~(constant_mask | nan_mask)
-    masked_data_array = data_array.where(valid_mask)
-
-    # Cells with internal NaN gaps are skipped; leading/trailing NaN padding is OK.
-    processable_mask = xr.apply_ufunc(
-        leading_trailing_nan_processable,
-        data_array,
-        input_core_dims=[[td.time_dim]],
-        vectorize=True,
-        dask="allowed",
-    )
-    internal_nan_mask = (
-        data_array.isnull().any(dim=td.time_dim) & valid_mask & ~processable_mask
-    )
-    n_internal_nan = int(internal_nan_mask.sum().item())
-    if n_internal_nan > 0:
-        logger.warning(
-            f"{n_internal_nan} valid grid cells contain internal NaN gaps in their "
-            "time series and will be skipped."
+    # Create a mask for non-constant, non-NaN, and internal-NaN-free cells, then
+    # apply the detector. For Dask-backed arrays, rechunk once (time=-1, chunked
+    # space) and evaluate the 2D boolean masks in a single fused Dask pass.
+    if use_dask:
+        chunked_data = _rechunk_for_dask(
+            data_array,
+            time_dim=td.time_dim,
+            space_dims=td.space_dims,
+        )
+        mask_compute_kwargs = _dask_compute_kwargs(
+            chunked_data, run_parallel=run_parallel, n_jobs=n_jobs
+        )
+        constant_mask_lazy = chunked_data.min(dim=td.time_dim) == chunked_data.max(
+            dim=td.time_dim
+        )
+        nan_mask_lazy = chunked_data.isnull().all(dim=td.time_dim)
+        has_any_nan_lazy = chunked_data.isnull().any(dim=td.time_dim)
+        processable_mask_lazy = xr.apply_ufunc(
+            leading_trailing_nan_processable,
+            chunked_data,
+            input_core_dims=[[td.time_dim]],
+            vectorize=True,
+            dask="parallelized",
+            output_dtypes=[bool],
+        )
+        constant_mask, nan_mask, has_any_nan, processable_mask = dask.compute(
+            constant_mask_lazy,
+            nan_mask_lazy,
+            has_any_nan_lazy,
+            processable_mask_lazy,
+            **mask_compute_kwargs,
         )
 
-    fully_valid_mask = valid_mask & processable_mask
-    masked_data_array = data_array.where(fully_valid_mask)
+        valid_mask = ~(constant_mask | nan_mask)
+        internal_nan_mask = has_any_nan & valid_mask & ~processable_mask
+        n_internal_nan = int(internal_nan_mask.sum().item())
+        if n_internal_nan > 0:
+            logger.warning(
+                f"{n_internal_nan} valid grid cells contain internal NaN gaps in their "
+                "time series and will be skipped."
+            )
 
-    # Initialize output array with NaN values
-    shifts = xr.full_like(data_array, fill_value=np.nan)
-
-    # Apply detector only to fully valid cells (no all-NaNs, no constants, and no NaNs inside time series)
-    if run_parallel and use_dask:
-        raise RuntimeError(
-            "Dask backend is not yet supported. Please use the Joblib backend instead."
-        )
-        # # Build chunking dict: time dimension must be -1 (single chunk), spatial dims can be chunked
-        # # TODO chunking code should be moved to a helper function
-        # chunk_dict: dict[str, int | str] = {td.time_dim: -1}
-        # for space_dim in td.space_dims:
-        #     chunk_dict[space_dim] = int(masked_data_array.sizes[td.space_dims[0]] / 4)
-        # masked_data_array = masked_data_array.chunk(chunk_dict)
-
-        # valid_shifts = (
-        #     xr.apply_ufunc(
-        #         method.fit_predict,
-        #         masked_data_array,
-        #         kwargs=dict(times_1d=td.numeric_time_values),
-        #         input_core_dims=[[td.time_dim]],
-        #         output_core_dims=[[td.time_dim]],
-        #         vectorize=True,
-        #         dask="parallelized",
-        #         output_dtypes=[masked_data_array.dtype],
-        #     )
-        #     .transpose(*data_array.dims)
-        #     .compute()
-        # )
-    elif run_parallel:
-        valid_shifts = _process_with_joblib(
-            method,  # only pass method object here
+        fully_valid_mask = valid_mask & processable_mask
+        masked_data_array = chunked_data.where(fully_valid_mask)
+        shifts = _process_with_dask(
+            method,
             da=masked_data_array,
             time_dim=td.time_dim,
             space_dims=td.space_dims,
             times_1d=td.numeric_time_values,
+            fully_valid_mask=fully_valid_mask,
+            run_parallel=run_parallel,
             n_jobs=n_jobs,
             show_progress=show_progress,
         )
     else:
-        valid_shifts = xr.apply_ufunc(
-            method.fit_predict,
-            masked_data_array,
-            kwargs=dict(times_1d=td.numeric_time_values),
-            input_core_dims=[[td.time_dim]],
-            output_core_dims=[[td.time_dim]],
-            vectorize=True,
-        ).transpose(*data_array.dims)
+        # Create separate masks for constant values and NaN values
+        constant_mask = data_array.min(dim=td.time_dim) == data_array.max(
+            dim=td.time_dim
+        )
+        nan_mask = data_array.isnull().all(dim=td.time_dim)
 
-    # Update only the valid cells in the output array
-    shifts = shifts.where(~fully_valid_mask, valid_shifts)
+        # Combine masks to get valid cells (not constant and not all NaN)
+        valid_mask = ~(constant_mask | nan_mask)
+
+        # Cells with internal NaN gaps are skipped; leading/trailing NaN padding is OK.
+        processable_mask = xr.apply_ufunc(
+            leading_trailing_nan_processable,
+            data_array,
+            input_core_dims=[[td.time_dim]],
+            vectorize=True,
+            dask="allowed",
+        )
+        internal_nan_mask = (
+            data_array.isnull().any(dim=td.time_dim) & valid_mask & ~processable_mask
+        )
+        n_internal_nan = int(internal_nan_mask.sum().item())
+        if n_internal_nan > 0:
+            logger.warning(
+                f"{n_internal_nan} valid grid cells contain internal NaN gaps in their "
+                "time series and will be skipped."
+            )
+
+        fully_valid_mask = valid_mask & processable_mask
+        masked_data_array = data_array.where(fully_valid_mask)
+
+        # Initialize output array with NaN values
+        shifts = xr.full_like(data_array, fill_value=np.nan)
+
+        # Apply detector only to fully valid cells (no all-NaNs, no constants, and no NaNs inside time series)
+        if run_parallel:
+            valid_shifts = _process_with_joblib(
+                method,  # only pass method object here
+                da=masked_data_array,
+                time_dim=td.time_dim,
+                space_dims=td.space_dims,
+                times_1d=td.numeric_time_values,
+                n_jobs=n_jobs,
+                show_progress=show_progress,
+            )
+        else:
+            valid_shifts = xr.apply_ufunc(
+                method.fit_predict,
+                masked_data_array,
+                kwargs={"times_1d": td.numeric_time_values},
+                input_core_dims=[[td.time_dim]],
+                output_core_dims=[[td.time_dim]],
+                vectorize=True,
+            ).transpose(*data_array.dims)
+
+        # Update only the valid cells in the output array
+        shifts = shifts.where(~fully_valid_mask, valid_shifts)
 
     # Rename the output variable
     shifts = shifts.rename(output_label)
@@ -404,3 +439,145 @@ def _process_with_joblib(
 
     # Match original dim order exactly
     return out_da.transpose(*da.dims)
+
+
+def _build_dask_chunks(
+    da: xr.DataArray,
+    time_dim: str,
+    space_dims: list[str],
+) -> dict[str, int]:
+    """Build a chunking dictionary for Dask-backed shift detection.
+
+    The temporal dimension is always a single chunk (``-1``) because shift
+    detectors operate on full 1D time series. Spatial dimensions that are not
+    already split across multiple chunks are divided into up to four chunks
+    (``ceil(size / 4)``, at least 1), while caller-supplied multi-chunk spatial
+    layouts are preserved.
+    """
+    chunk_dict: dict[str, int] = {time_dim: -1}
+    chunksizes = da.chunksizes if da.chunks is not None else {}
+    for space_dim in space_dims:
+        existing = chunksizes.get(space_dim, ())
+        if len(existing) > 1:
+            continue
+        size = da.sizes[space_dim]
+        chunk_dict[space_dim] = max(1, (size + 3) // 4)
+    return chunk_dict
+
+
+def _rechunk_for_dask(
+    da: xr.DataArray,
+    time_dim: str,
+    space_dims: list[str],
+) -> xr.DataArray:
+    """Ensure ``da`` has a single chunk along ``time_dim`` and chunked spatial dims."""
+    chunk_dict = _build_dask_chunks(da, time_dim=time_dim, space_dims=space_dims)
+    if (
+        da.chunks is not None
+        and len(chunk_dict) == 1
+        and len(da.chunksizes[time_dim]) == 1
+    ):
+        return da
+    return da.chunk(chunk_dict)
+
+
+def _is_distributed_scheduler(da: xr.DataArray) -> bool:
+    """Return True if Dask will execute ``da`` on a distributed client."""
+    scheduler = dask.base.get_scheduler(collections=[da])
+    return scheduler is not None and getattr(scheduler, "__module__", "").startswith(
+        "distributed"
+    )
+
+
+def _dask_compute_kwargs(
+    da: xr.DataArray,
+    run_parallel: bool,
+    n_jobs: int,
+) -> dict[str, object]:
+    """Build keyword arguments passed to Dask ``compute()``."""
+    if not run_parallel:
+        return {"scheduler": "synchronous"}
+    if n_jobs == 0:
+        raise ValueError("n_jobs cannot be 0.")
+    if n_jobs == -1:
+        return {}
+    if _is_distributed_scheduler(da):
+        logger.debug(
+            "Ignoring n_jobs=%s because an active Dask distributed client "
+            "manages workers.",
+            n_jobs,
+        )
+        return {}
+    num_workers = max(1, cpu_count() + 1 + n_jobs) if n_jobs < 0 else n_jobs
+    return {"num_workers": num_workers}
+
+
+def _fit_predict_1d(
+    values_1d: np.ndarray,
+    method: ShiftsMethod,
+    times_1d: np.ndarray,
+    output_dtype: np.dtype,
+) -> np.ndarray:
+    """Run ``method.fit_predict`` on one 1D series, validating shape and dtype."""
+    res = np.asarray(method.fit_predict(values_1d, times_1d=times_1d))
+    if res.shape != (values_1d.shape[0],):
+        raise ValueError(
+            "fit_predict must return a 1D array with length equal to the time dimension"
+        )
+    if res.dtype != output_dtype:
+        res = res.astype(output_dtype, copy=False)
+    return res
+
+
+def _process_with_dask(
+    method: ShiftsMethod,
+    da: xr.DataArray,
+    time_dim: str,
+    space_dims: list[str],
+    times_1d: np.ndarray,
+    fully_valid_mask: xr.DataArray | None = None,
+    run_parallel: bool = True,
+    n_jobs: int = -1,
+    show_progress: bool = True,
+) -> xr.DataArray:
+    """Parallelise per-cell ``fit_predict`` on a chunked DataArray using Dask.
+
+    Rechunks ``da`` so that ``time_dim`` is a single chunk and unsplit spatial
+    dimensions are chunked, applies ``method.fit_predict`` via
+    ``xr.apply_ufunc(..., dask="parallelized")``, masks invalid cells to NaN if
+    ``fully_valid_mask`` is provided, and computes the result in one pass.
+    """
+    if da.chunks is None:
+        raise RuntimeError(
+            "Dask backend requires chunked data. "
+            "In-memory arrays should use the Joblib or serial backend."
+        )
+
+    chunked_da = _rechunk_for_dask(da, time_dim=time_dim, space_dims=space_dims)
+    output_dtype = np.result_type(chunked_da.dtype, np.float32)
+
+    valid_shifts = xr.apply_ufunc(
+        _fit_predict_1d,
+        chunked_da,
+        kwargs={
+            "method": method,
+            "times_1d": times_1d,
+            "output_dtype": output_dtype,
+        },
+        input_core_dims=[[time_dim]],
+        output_core_dims=[[time_dim]],
+        vectorize=True,
+        dask="parallelized",
+        output_dtypes=[output_dtype],
+    ).transpose(*da.dims)
+
+    if fully_valid_mask is not None:
+        valid_shifts = valid_shifts.where(fully_valid_mask)
+
+    compute_kwargs = _dask_compute_kwargs(
+        valid_shifts, run_parallel=run_parallel, n_jobs=n_jobs
+    )
+    use_progress = show_progress and not _is_distributed_scheduler(valid_shifts)
+    ctx = ProgressBar() if use_progress else nullcontext()
+    with ctx:
+        return valid_shifts.compute(**compute_kwargs)
