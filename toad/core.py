@@ -408,7 +408,10 @@ class TOAD:
             output_label_suffix: A suffix to add to the output label. Defaults to `""`.
             overwrite: Whether to overwrite existing variable. Defaults to `False`.
             run_parallel: Whether to run the shift detection in parallel. Defaults to True.
-            n_jobs: Number of jobs to run in parallel. Defaults to -1 (use all available cores).
+                In-memory arrays use Joblib; Dask-backed chunked arrays automatically use the
+                Dask backend (or Dask's synchronous scheduler when ``run_parallel=False``).
+            n_jobs: Number of jobs to run in parallel. Defaults to -1 (use all available cores
+                for Joblib, or the active Dask scheduler/client configuration for Dask).
             show_progress: Whether to show a progress bar during parallel processing. Defaults to True.
 
         Raises:

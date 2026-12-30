@@ -58,6 +58,7 @@ dependencies = [
     "optuna",
     "cftime",
     "joblib",
+    "dask",
     "tqdm",
     "tqdm-joblib"
 ]
@@ -107,6 +108,7 @@ astropy-healpix = "astropy_healpix"
 optuna = "optuna"
 cftime = "cftime"
 joblib = "joblib"
+dask = "dask"
 tqdm = "tqdm"
 tqdm-joblib = "tqdm_joblib"
 pre-commit = "pre_commit"
